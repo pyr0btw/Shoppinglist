@@ -2,6 +2,9 @@ package com.example.demo;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -17,6 +20,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 // Unit-Tests für die Geschäftslogik, ohne Spring-Kontext und ohne Datenbank (Repositories sind gemockt)
+@ExtendWith(OutputCaptureExtension.class)
 class ShoppinglistServiceTests {
 
 	private ShoppinglistRepository repository;
@@ -114,6 +118,50 @@ class ShoppinglistServiceTests {
 
 		service.mitgliedEntfernen(1L, "pia@example.com", "pia@example.com");
 		assertThat(liste.getMitglieder()).containsExactly("ben@example.com");
+	}
+
+	@Test
+	void verweigerterZugriffWirdAlsWarnungMitMaskierterPersonGeloggt(CapturedOutput ausgabe) {
+		when(repository.findById(1L)).thenReturn(Optional.of(new Shoppinglist("Privat", "tom@example.com")));
+
+		assertThatThrownBy(() -> service.deleteProdukt(1L, 5L, "anna@example.com"))
+				.isInstanceOf(ResponseStatusException.class);
+
+		assertThat(ausgabe).contains("WARN").contains("Zugriff verweigert").contains("an***@example.com");
+		assertThat(ausgabe).doesNotContain("anna@example.com");
+	}
+
+	@Test
+	void besitzerPruefungWirdAlsWarnungGeloggt(CapturedOutput ausgabe) {
+		Shoppinglist liste = new Shoppinglist("WG", "tom@example.com");
+		liste.getMitglieder().add("pia@example.com");
+		when(repository.findById(1L)).thenReturn(Optional.of(liste));
+
+		assertThatThrownBy(() -> service.einladungErstellen(1L, "pia@example.com"))
+				.isInstanceOf(ResponseStatusException.class);
+
+		assertThat(ausgabe).contains("WARN").contains("pi***@example.com ist nicht Besitzer von Liste 1");
+	}
+
+	@Test
+	void normaleAktionenWerdenAlsInfoOhneTokenGeloggt(CapturedOutput ausgabe) {
+		Shoppinglist liste = new Shoppinglist("WG", "tom@example.com");
+		when(repository.findById(1L)).thenReturn(Optional.of(liste));
+
+		service.create("Party", "max@example.com");
+		service.einladungErstellen(1L, "tom@example.com");
+
+		assertThat(ausgabe).contains("INFO").contains("angelegt von ma***@example.com")
+				.contains("Einladungslink für Liste 1 erstellt von to***@example.com");
+		assertThat(ausgabe).doesNotContain(liste.getEinladungToken());
+	}
+
+	@Test
+	void personenWerdenMaskiert() {
+		assertThat(ShoppinglistService.maskiert("timo@example.com")).isEqualTo("ti***@example.com");
+		assertThat(ShoppinglistService.maskiert("a@b.de")).isEqualTo("a***@b.de");
+		assertThat(ShoppinglistService.maskiert("00u1abcdef")).isEqualTo("00***");
+		assertThat(ShoppinglistService.maskiert(null)).isEqualTo("unbekannt");
 	}
 
 }

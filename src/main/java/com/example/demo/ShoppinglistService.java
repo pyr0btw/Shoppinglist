@@ -1,5 +1,7 @@
 package com.example.demo;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -12,6 +14,9 @@ import java.util.UUID;
 
 @Service
 public class ShoppinglistService {
+
+	// INFO für normale Aktionen, WARN für verweigerte Zugriffe. Personen werden nur maskiert geloggt, Tokens nie.
+	private static final Logger log = LoggerFactory.getLogger(ShoppinglistService.class);
 
 	private final ShoppinglistRepository repository;
 	private final ShoppinglistEntryRepository entryRepository;
@@ -30,7 +35,9 @@ public class ShoppinglistService {
 	}
 
 	public Shoppinglist create(String name, String owner) {
-		return repository.save(new Shoppinglist(name.trim(), owner));
+		Shoppinglist liste = repository.save(new Shoppinglist(name.trim(), owner));
+		log.info("Liste {} angelegt von {}", liste.getId(), maskiert(owner));
+		return liste;
 	}
 
 	@Transactional
@@ -43,6 +50,7 @@ public class ShoppinglistService {
 	@Transactional
 	public void delete(Long listeId, String owner) {
 		repository.delete(findeEigeneListe(listeId, owner)); // löscht die Produkte mit (cascade)
+		log.info("Liste {} gelöscht von {}", listeId, maskiert(owner));
 	}
 
 	@Transactional
@@ -52,6 +60,7 @@ public class ShoppinglistService {
 				ohneNull(neu.notiz()), false);
 		entryRepository.save(produkt); // vergibt die id
 		liste.getProdukte().add(produkt); // verknüpft das Produkt beim Speichern mit der Liste
+		log.info("Produkt {} zu Liste {} hinzugefügt von {}", produkt.getId(), listeId, maskiert(person));
 		return produkt;
 	}
 
@@ -75,6 +84,7 @@ public class ShoppinglistService {
 	public void deleteProdukt(Long listeId, Long produktId, String person) {
 		Shoppinglist liste = findeListeMitZugriff(listeId, person);
 		liste.getProdukte().remove(findeProdukt(liste, produktId)); // orphanRemoval löscht die Zeile
+		log.info("Produkt {} aus Liste {} gelöscht von {}", produktId, listeId, maskiert(person));
 	}
 
 	// Nur der Besitzer darf einen neuen Link erzeugen; ein alter Link wird dadurch ungültig
@@ -82,6 +92,7 @@ public class ShoppinglistService {
 	public EinladungsLink einladungErstellen(Long listeId, String person) {
 		Shoppinglist liste = findeEigeneListe(listeId, person);
 		liste.setEinladung(UUID.randomUUID().toString(), Instant.now().plus(EINLADUNG_GUELTIG));
+		log.info("Einladungslink für Liste {} erstellt von {}", listeId, maskiert(person)); // Token selbst nicht loggen
 		return new EinladungsLink(liste.getEinladungToken(), liste.getEinladungGueltigBis());
 	}
 
@@ -98,6 +109,7 @@ public class ShoppinglistService {
 	@Transactional
 	public void einladungWiderrufen(Long listeId, String person) {
 		findeEigeneListe(listeId, person).setEinladung(null, null);
+		log.info("Einladungslink für Liste {} widerrufen von {}", listeId, maskiert(person));
 	}
 
 	@Transactional(readOnly = true)
@@ -109,8 +121,8 @@ public class ShoppinglistService {
 	@Transactional
 	public Shoppinglist einladungAnnehmen(String token, String person) {
 		Shoppinglist liste = findeEinladung(token);
-		if (!liste.istBesitzer(person)) {
-			liste.getMitglieder().add(person);
+		if (!liste.istBesitzer(person) && liste.getMitglieder().add(person)) {
+			log.info("Einladung zu Liste {} angenommen von {}", liste.getId(), maskiert(person));
 		}
 		return liste;
 	}
@@ -120,17 +132,26 @@ public class ShoppinglistService {
 	public void mitgliedEntfernen(Long listeId, String mitglied, String person) {
 		Shoppinglist liste = findeListeMitZugriff(listeId, person);
 		if (!liste.istBesitzer(person) && !mitglied.equals(person)) {
+			log.warn("Zugriff verweigert: {} wollte {} aus Liste {} entfernen", maskiert(person), maskiert(mitglied), listeId);
 			throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Nur der Besitzer kann andere entfernen");
 		}
 		if (!liste.getMitglieder().remove(mitglied)) {
 			throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Kein Mitglied dieser Liste");
+		}
+		if (mitglied.equals(person)) {
+			log.info("Liste {} verlassen von {}", listeId, maskiert(person));
+		} else {
+			log.info("Mitglied {} aus Liste {} entfernt von {}", maskiert(mitglied), listeId, maskiert(person));
 		}
 	}
 
 	private Shoppinglist findeEinladung(String token) {
 		return repository.findByEinladungToken(token)
 				.filter(liste -> liste.getEinladungGueltigBis().isAfter(Instant.now()))
-				.orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Einladung ungültig oder abgelaufen"));
+				.orElseThrow(() -> {
+					log.warn("Ungültige oder abgelaufene Einladung aufgerufen");
+					return new ResponseStatusException(HttpStatus.NOT_FOUND, "Einladung ungültig oder abgelaufen");
+				});
 	}
 
 	// Besitzer und Mitglieder dürfen die Liste sehen und bearbeiten.
@@ -138,16 +159,29 @@ public class ShoppinglistService {
 	private Shoppinglist findeListeMitZugriff(Long listeId, String person) {
 		return repository.findById(listeId)
 				.filter(liste -> liste.hatZugriff(person))
-				.orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Liste nicht gefunden"));
+				.orElseThrow(() -> {
+					log.warn("Zugriff verweigert: Liste {} gibt es nicht oder sie gehört nicht {}", listeId, maskiert(person));
+					return new ResponseStatusException(HttpStatus.NOT_FOUND, "Liste nicht gefunden");
+				});
 	}
 
 	// Löschen und Teilen darf nur der Besitzer
 	private Shoppinglist findeEigeneListe(Long listeId, String person) {
 		Shoppinglist liste = findeListeMitZugriff(listeId, person);
 		if (!liste.istBesitzer(person)) {
+			log.warn("Zugriff verweigert: {} ist nicht Besitzer von Liste {}", maskiert(person), listeId);
 			throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Nur der Besitzer darf das");
 		}
 		return liste;
+	}
+
+	// "timo@example.com" -> "ti***@example.com", andere Kennungen -> "ab***"
+	static String maskiert(String person) {
+		if (person == null || person.isBlank()) return "unbekannt";
+		int at = person.indexOf('@');
+		String name = at >= 0 ? person.substring(0, at) : person;
+		String sichtbar = name.substring(0, Math.min(2, name.length()));
+		return sichtbar + "***" + (at >= 0 ? person.substring(at) : "");
 	}
 
 	private static String ohneNull(String text) {
